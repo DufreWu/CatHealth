@@ -65,13 +65,16 @@ def legal_max(nutrient, basis, moisture_pct=None, cfg=None):
 def parse_nutrients(text):
     values, issues, evidence = {}, [], []
     for key, label in LABELS.items():
-        matches = list(re.finditer(rf'(?<!\w)(?:{label})(?!\w)\s*[:：]?\s*(?P<q>≥|≤|>=|<=|>|<|min\.?|max\.?|vähintään|enintään)?\s*(?P<n>-?\d+(?:[.,]\d+)?)\s*(?P<u>mg\s*/\s*kg|g\s*/\s*100\s*g|g\s*/\s*kg|%)(?!\w)', text, re.I))
+        matches = list(re.finditer(rf'(?<!\w)(?:{label})(?!\w)\s*[:：]?\s*\(?\s*(?P<q>≥|≤|>=|<=|>|<|min\.?|max\.?|vähintään|enintään)?\s*(?P<n>-?\d+(?:[.,]\d+)?)\s*(?P<u>mg\s*/\s*kg|g\s*/\s*100\s*g|g\s*/\s*kg|%)(?!\w)', text, re.I))
         nums = []
         for m in matches:
             n = float(m['n'].replace(',', '.'))
             unit = re.sub(r'\s+', '', m['u'].lower())
             n *= {'%':1, 'g/100g':1, 'g/kg':.1, 'mg/kg':.0001}[unit]
             evidence.append({'nutrient':key,'raw':m[0],'pct':n,'qualifier':m['q']})
+            if key == 'taurine' and n > config()['validation']['taurine_max']:
+                evidence[-1]['warning'] = '牛磺酸单位异常，已忽略'
+                continue
             if m['q']:
                 issues.append(f'{key}: 标签为上下限，未作为精确值分析')
             else:
@@ -85,8 +88,14 @@ def parse_nutrients(text):
 
 def classify_declaration(text):
     cfg = json.loads((ROOT/'config/declarations.json').read_text(encoding='utf-8'))
-    for kind in ('complementary', 'complete'):
+    for kind in ('complementary_stems', 'complementary', 'complete', 'inflected'):
         for word in cfg[kind]:
+            if kind in ('complementary_stems','inflected'):
+                m = re.search(r'\w*'+re.escape(word)+r'\w*', text, re.I)
+                if m:
+                    reason = 'complementary' if kind == 'complementary_stems' else 'declaration_inflected'
+                    return reason, text[max(0,m.start()-70):m.end()+100].strip()
+                continue
             m = re.search(r'(?<!\w)'+re.escape(word)+r'(?!\w)', text, re.I)
             if m:
                 return kind, text[max(0,m.start()-70):m.end()+100].strip()
@@ -94,15 +103,16 @@ def classify_declaration(text):
 
 
 def validate(values, food_type, issues=()):
+    rules = config()['validation']
     reasons = list(issues)
     suspect = any(v is not None and (not math.isfinite(v) or v < 0 or v > 100) for v in values.values())
     known = [values.get(k) for k in CORE if values.get(k) is not None]
-    if sum(known) > 100 + 1e-8:
+    if sum(known) > rules["sum_max"] + 1e-8:
         suspect = True
-        reasons.append('已知五项分析成分加和超过 100%')
+        reasons.append(f"已知五项分析成分加和超过 {rules['sum_max']}%")
     if suspect:
         reasons.append('标签数值异常，禁止进入分析')
-    limits = {'protein':(4,50), 'fat':(1,30), 'moisture':(3,12) if food_type=='dry' else (70,86)}
+    limits = {'protein':rules['protein'], 'fat':rules['fat'], 'moisture':rules[food_type]}
     for k, (lo, hi) in limits.items():
         if values.get(k) is not None and not lo <= values[k] <= hi:
             reasons.append(f'{k}: 超出入库复核范围 {lo}–{hi}%')

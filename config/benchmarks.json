@@ -1,9 +1,15 @@
 {
-  "framework_version": "2.2",
+  "framework_version": "2.3",
+  "validation": {
+    "sum_max": 102, "taurine_max": 100,
+    "protein": [4, 65], "fat": [0.1, 30],
+    "dry": [3, 12], "wet": [70, 88]
+  },
   "source": "PawBase FEDIAF 猫粮评估框架项目文档（2026-10-26）引用 FEDIAF Nutritional Guidelines 2025",
   "last_reviewed": null,
   "verification_note": "本演示按产品经理提供的边界实现；原始文献尚未逐条核验，不代表医疗适用性或完整营养合规认证。",
   "verification_log": [
+    {"date":"2026-12-28","by":"PawBase","item":"水分声明","reference":"https://eur-lex.europa.eu/legal-content/EN/ALL/?uri=CELEX%3A32009R0767","result":"附件 I 第 6 点，在附件 V 或饲料原料目录没有其他规定时，其他饲料超过 14% 须声明水分。不能据此推算未声明的数值。"},
     {"date":"2026-10-26","by":"项目文档 assets/project_summary.pdf","item":"维生素 D 法定上限 227","reference":"FEDIAF 2025 Table III-4a（第 18 页）","result":"单位为 IU/100 g DM，非每 kg 原样"},
     {"date":"2026-10-26","by":"项目文档 assets/project_summary.pdf","item":"单位换算系数","reference":"FEDIAF 2025 Table III-2（第 13 页）","result":"×0.598：每 100 g DM → 每 MJ；×0.239：每 1000 kcal → 每 MJ；×1.6736：每 MJ → 每 100 g DM"},
     {"date":"2026-10-26","by":"项目文档 assets/project_summary.pdf","item":"钠 3.75 g/1000 kcal ME","reference":"FEDIAF 2025 Table III-4a/b 脚注 e","result":"一致；原文为对健康猫的上限数据，非营养上限"}

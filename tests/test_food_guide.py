@@ -219,10 +219,10 @@ class DatabaseTests(unittest.TestCase):
 
     def test_reanalysis_and_stats(self):
         import_products(self.db,[product(),product('second')])
-        self.assertEqual(self.db.reanalyze('2.2',True),0)
-        self.assertEqual(self.db.reanalyze('2.2'),2)
+        self.assertEqual(self.db.reanalyze('2.3',True),0)
+        self.assertEqual(self.db.reanalyze('2.3'),2)
         with self.assertRaises(ValueError):self.db.reanalyze('9.0')
-        self.assertEqual(stats(self.db.products())['dry:adult']['protein_dm_pct']['count'],2)
+        self.assertEqual(stats(self.db.products())['dry:adult']['protein_dm_pct']['count'],1)
 
 class HttpTests(unittest.TestCase):
     @classmethod

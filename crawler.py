@@ -61,9 +61,9 @@ def as_list(value):
     return value if isinstance(value, list) else ([] if value is None else [value])
 
 
-def checked_url(url):
+def checked_url(url, media=False):
     p = urlsplit(url)
-    if p.scheme != "https" or p.hostname not in HOSTS or p.username or p.password or p.port not in (None, 443):
+    if p.scheme != "https" or p.hostname not in (HOSTS | ({"media.zooplus.com"} if media else set())) or p.username or p.password or p.port not in (None, 443):
         raise ValueError(f"只支持这两个网站的 HTTPS URL: {url}")
     return urlunsplit(("https", p.hostname, p.path or "/", p.query, ""))
 
@@ -74,7 +74,7 @@ def group_url(url):
 
 
 def site_name(url):
-    return "zooplus" if urlsplit(url).hostname in {"zooplus.fi", "www.zooplus.fi"} else "peten"
+    return "zooplus" if urlsplit(url).hostname in {"zooplus.fi", "www.zooplus.fi", "media.zooplus.com"} else "peten"
 
 
 def is_product_url(url):
@@ -154,8 +154,8 @@ class Client:
         self.stopped.add(site_name(url))
         raise HostStopped(reason)
 
-    def request(self, url):
-        url = checked_url(url)
+    def request(self, url, binary=False):
+        url = checked_url(url, media=True)
         site = site_name(url)
         if site in self.stopped:
             raise HostStopped(f"{site} 本次运行已停止")
@@ -176,12 +176,12 @@ class Client:
                     body.extend(chunk)
                     if len(body) > 20 * 1024 * 1024:
                         raise CrawlError("页面超过20 MiB，停止读取")
-                return r.status_code, {k.lower(): v for k, v in r.headers.items()}, bytes(body).decode("utf-8", errors="replace")
+                return r.status_code, {k.lower(): v for k, v in r.headers.items()}, bytes(body) if binary else bytes(body).decode("utf-8", errors="replace")
         except requests.RequestException as exc:
             raise CrawlError(f"请求失败: {exc}") from exc
 
     def rules_for(self, url):
-        p = urlsplit(checked_url(url))
+        p = urlsplit(checked_url(url, media=True))
         if p.netloc in self.robots:
             return self.robots[p.netloc]
         robots_url = f"https://{p.netloc}/robots.txt"
@@ -207,6 +207,20 @@ class Client:
             self.robots[p.netloc] = rules
             return rules
         self.stop(url, "robots.txt 重定向过多")
+
+    def label_image(self, url):
+        url = checked_url(url, media=True)
+        if urlsplit(url).hostname != 'media.zooplus.com':
+            raise CrawlError('包装图域名不匹配')
+        path = self.cache / (hashlib.sha256(url.encode()).hexdigest()+'.image')
+        if not path.exists():
+            if not self.rules_for(url).allowed(url):
+                raise CrawlError('robots.txt 不允许抓取图片')
+            code, headers, body = self.request(url, binary=True)
+            if code != 200 or not headers.get('content-type','').startswith('image/'):
+                raise CrawlError(f'图片不可用 HTTP {code}')
+            path.write_bytes(body)
+        return path
 
     def get(self, url):
         original = checked_url(url)
@@ -275,7 +289,7 @@ def percent_observations(text, location):
     """Only extract explicitly %-marked named nutrients, never guess units."""
     found = []
     for nutrient, label in CORE.items():
-        regex = rf"(?<!\w)(?:{label})\s*[:：]?\s*(?P<qual>≥|≤|>=|<=|>|<|min\.?|max\.?|vähintään|enintään)?\s*(?P<n>\d+(?:[.,]\d+)?)\s*%"
+        regex = rf"(?<!\w)(?:{label})\s*[:：]?\s*\(?\s*(?P<qual>≥|≤|>=|<=|>|<|min\.?|max\.?|vähintään|enintään)?\s*(?P<n>\d+(?:[.,]\d+)?)\s*%"
         for m in re.finditer(regex, text, re.I):
             q = (m.group("qual") or "").lower()
             kind = "minimum" if q in ("≥", ">=", "min", "min.", "vähintään") else (
@@ -333,7 +347,7 @@ def extract_offers(node):
             continue
         # Keep aggregate prices and membership conditions distinct from a price.
         kept = {k: offer[k] for k in ("@type", "url", "price", "priceCurrency", "availability",
-                "lowPrice", "highPrice", "offerCount", "priceValidUntil", "priceSpecification", "validForMemberTier", "eligibleQuantity", "priceType") if k in offer}
+                "lowPrice", "highPrice", "offerCount", "priceValidUntil", "priceSpecification", "validForMemberTier", "eligibleQuantity", "referenceQuantity", "subscription", "priceType") if k in offer}
         kept["price_source"] = "jsonld:offers; verify checkout conditions"
         results.append(kept)
     return results
@@ -344,6 +358,52 @@ def product_text(soup, site, schema_description=""):
                  '#feedingrecommendation-panel, #ingredients-panel') if site == 'zooplus' else '.html-reset'
     sections = [node.get_text("\n", strip=True) for node in soup.select(selectors)]
     return "\n".join([text_html(schema_description)] + sections)
+
+
+def expand_variants(html, product):
+    """Read the same article data that drives the constituents selector."""
+    if product['source_site'] != 'zooplus':
+        return product
+    chunks = []
+    for payload in re.findall(r'self\.__next_f\.push\((.*?)\)</script>', html, re.S):
+        try:
+            item = json.loads(payload)
+            if isinstance(item, list) and len(item) == 2 and item[0] == 1 and isinstance(item[1], str):
+                chunks.append(item[1])
+        except ValueError:
+            continue
+    stream = ''.join(chunks)
+    pid = str(product['product_id'])
+    variants = {v['sku']: v for v in product['variants']}
+    for match in re.finditer(r'"product":(?=\{"shopIdentifier")', stream):
+        try:
+            group, _ = json.JSONDecoder().raw_decode(stream, match.end())
+        except ValueError:
+            continue
+        if str(group['shopIdentifier']) != pid:
+            continue
+        blocks = []
+        for article in group.get('articleVariants') or []:
+            sku = f"{pid}.{article.get('variantId')}"
+            variant = variants.get(sku)
+            if not variant or (variant.get('gtin') and str(article.get('ean')) != str(variant['gtin'])):
+                continue
+            if not variant.get('gtin'):
+                variant['gtin'] = article.get('ean')
+            if variant.get('gtin'):
+                variant['label_images'] = [pic['full'] for pic in article.get('pictures') or [] if pic.get('full')]
+            variant['size_label'] = article.get('description')
+            rows = article.get('articleConstituents') or []
+            raw = '\n'.join(f"{r.get('ingredientName')} {r.get('amount')} {r.get('unit')}" for r in rows)
+            if raw:
+                blocks.append(make_block('variant', raw, 'articleConstituents', sku, 'article'))
+        if blocks:
+            product['nutrition_blocks'] = [b for b in product['nutrition_blocks'] if b['scope']=='page_description'] + blocks
+            product['warnings'] = [w for w in product['warnings'] if not w.startswith('zooplus_table')]
+            if len(blocks) < len(variants):
+                product['warnings'].append('some_variant_tables_unavailable')
+        break
+    return product
 
 
 def parse_product(html, url, fetched_at=None):
@@ -420,12 +480,12 @@ def parse_product(html, url, fetched_at=None):
     brand = product.get("brand")
     brand = brand.get("name") if isinstance(brand, dict) else brand
     imgs = [x.get("url") if isinstance(x, dict) else x for x in as_list(product.get("image"))]
-    return {"schema_version": VERSION, "source_site": site_name(url), "source_url": url,
+    return expand_variants(html, {"schema_version": VERSION, "source_site": site_name(url), "source_url": url,
             "fetched_at": fetched_at or now(), "product_id": str(product.get("productGroupID") or product.get("sku") or target.split("/")[-1]),
             "name": product.get("name"), "brand": brand, "product_description_raw": product_text(soup, site_name(url), product.get("description", "")), "page_text_snapshot": product_text(soup, site_name(url), product.get("description", "")), "images": [x for x in imgs if x],
             "breadcrumbs": crumbs, "variants": variants, "ingredient_blocks": ingredient_blocks,
             "nutrition_blocks": nutrition_blocks, "warnings": warnings,
-            "review_status": "unreviewed", "market": "FI"}
+            "review_status": "unreviewed", "market": "FI"})
 
 
 def listing_links(html, url):
@@ -611,6 +671,9 @@ def main(argv=None):
     if args.resume and (args.output / "products.json").exists():
         try:
             existing = json.loads((args.output / "products.json").read_text(encoding="utf-8"))
+            if args.database:
+                from pipeline import hydrate_cache
+                hydrate_cache([x for x in existing if x.get('source_site')=='zooplus'], args.cache)
             done = {group_url(x["source_url"]) for x in existing}
         except (OSError, ValueError, KeyError, TypeError) as exc:
             p.error(f"--resume 无法读取已有 products.json: {exc}")
