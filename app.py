@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote
 from database import Database, stats
-from nutrition import config
+from nutrition import config, label_sections
 from pipeline import import_products
 
 ROOT=Path(__file__).resolve().parent
@@ -46,6 +46,8 @@ def handler_for(db, demo=False):
                 if path.startswith('/api/products/'):
                     key=path[len('/api/products/'):]
                     product=next((p for p in products if p['id']==key),None)
+                    if product:
+                        product['label_sections']=label_sections(product['nutrition_raw'])
                     return self.respond(200,product) if product else self.respond(404,{'error':'商品不存在'})
                 if path=='/api/compare':
                     ids=list(dict.fromkeys(arg('ids').split(',')))

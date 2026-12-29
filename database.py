@@ -140,7 +140,7 @@ class Database:
                     values['moisture']=r['as_fed']['moisture']
                 r.update(as_fed=values,nutrient_evidence=evidence)
                 r['warnings']=list(dict.fromkeys(r['warnings']+[e['warning'] for e in evidence if 'warning' in e]))
-                r['data_suspect'],r['needs_review'],r['review_reasons']=validate(values,r['product_type'],issues)
+                r['data_suspect'],r['needs_review'],r['review_reasons']=validate(values,r['product_type'],issues,record=r)
                 r['analysis']=analyze(r,cfg)
                 r['analyzed_at']=now() if not (r['needs_review'] or r['data_suspect']) else None
                 r['framework_version']=version

@@ -71,9 +71,12 @@ def standard_offers(p, food_type=None):
     return result
 
 
+PANEL_HEADING = re.compile(r'(?m)^([^:\n%]{2,90}):[ \t]*\n')
+
+
 def named_labels(raw):
     """Split only explicit headings followed by their own complete core label."""
-    sections=re.split(r'(?m)^([^:\n%]{2,90}):[ \t]*\n',raw)
+    sections=PANEL_HEADING.split(raw)
     if sections[0].strip():
         return {}
     labels={}
@@ -83,6 +86,52 @@ def named_labels(raw):
             return {}
         labels[title]=text.strip()
     return labels
+
+
+def flavour_prose(raw, variant):
+    """Distinguish a single flavour from a longer recipe sharing its prefix."""
+    parts=PANEL_HEADING.split(raw)
+    if not variant or len(parts)<3 or parts[0].strip():
+        return raw
+    sections=list(zip(parts[1::2],parts[2::2]))
+    # A truncated panel can still identify its flavour, but cannot create a record.
+    if not all(parse_nutrients(body)[0]['protein'] is not None for _,body in sections):
+        return raw
+    key=' '.join(variant.casefold().split())
+    def matches(title):
+        title=' '.join(title.casefold().split())
+        if key == title:
+            return True
+        # "Lohi & sorsa ja Kenguru & ankka" names two paired recipes.
+        pairs=title.split(' ja ')
+        if len(pairs)>1 and all('&' in pair for pair in pairs):
+            return key in pairs
+        return False
+    return '\n'.join(body.strip() for title,body in sections if matches(title))
+
+
+def inline_flavours(block, ingredients):
+    """Split repeated, explicitly named Finnish panels only with matching ingredients."""
+    raw=block['raw']
+    headings=list(re.finditer(r'(?:^|(?<=\. ))([^.:\n]{3,100}\d+\s*g)\.\s+Analyyttiset ainesosat:',raw,re.I))
+    if (len(headings)<2 or headings[0].start()!=0 or
+            len(headings)!=raw.casefold().count('analyyttiset ainesosat:')):
+        return []
+    ing='\n'.join(b['raw'] for b in ingredients if b.get('variant')==block.get('variant'))
+    titles=[m[1] for m in headings]
+    if len(set(titles))!=len(titles) or any(ing.count(t+'.')!=1 for t in titles):
+        return []
+    starts=[ing.index(t+'.') for t in titles]
+    if starts!=sorted(starts):
+        return []
+    result=[]
+    for m,end,start,stop in zip(headings,[h.start() for h in headings[1:]]+[len(raw)],starts,starts[1:]+[len(ing)]):
+        text=raw[m.start():end].strip()
+        values,issues,_=parse_nutrients(text)
+        if issues or any(values[k] is None for k in ('protein','fat','fiber','ash','moisture')):
+            return []
+        result.append(dict(scope='flavour',variant=m[1],raw=text,ingredients=ing[start:stop].strip()))
+    return result
 
 
 def normalize(p):
@@ -113,14 +162,17 @@ def normalize(p):
     labels_by_name=named_labels(page_text)
     if len(labels_by_name)>1 and (scopes[0]['scope']=='page_description' or mixed):
         scopes=[dict(scope='flavour',variant=title,raw=text) for title,text in labels_by_name.items()]
+    if source=='peten' and len(scopes)==1 and scopes[0]['scope']=='variant':
+        scopes=inline_flavours(scopes[0],ingredients) or scopes
     records=[]
     skipped=[]
+    addons=[]
     for block in scopes:
         scope=block.get('variant')
         matching_variants=[v for v in p.get('variants',[]) if v.get('sku')==scope or (scope and block['scope']=='rendered_table_variant' and re.search(r'(?<![\d.,])'+re.escape(str(scope))+r'(?![\d.,])',v.get('name') or '',re.I))]
         variant_label=' '.join(v.get('size_label') or v.get('name') or '' for v in matching_variants)
-        if variant_label.casefold().startswith('oheen:'):
-            skipped.append(scope)
+        if re.match(r'^oheen(?: märkäruoka)?:',variant_label,re.I):
+            addons.append(scope)
             continue
         if mixed and block['scope']!='flavour' and (block['scope']!='variant' or len(scopes)<2 or not variant_label or
                       re.search(r'^[\d., x×kg]+$',variant_label,re.I)):
@@ -133,11 +185,7 @@ def normalize(p):
         # Page-level analytical prose is also applicable to a rendered table;
         # disagreement must reach review instead of silently selecting one.
         if block['scope']=='rendered_table_variant' or (block.get('source')=='article' and not mixed):
-            prose=page_text
-            if labels_by_name:
-                # A flavour heading limits the scope even if only one flavour has prose.
-                prose='\n'.join(text for title,text in labels_by_name.items()
-                                if variant_label and variant_label.casefold() in title.casefold())
+            prose=flavour_prose(page_text,variant_label)
             table_values=parse_nutrients(nutrient_text)[0]
             if table_values['moisture'] is None and infer_type(p,None,matching_variants)=='dry':
                 # Unscoped moisture needs M1 proof. Preserve disagreements on the other fields.
@@ -153,8 +201,7 @@ def normalize(p):
         food_type=infer_type(p,values['moisture'],matching_variants if block['scope']=='variant' else None)
         if not food_type or food_type=='excluded':
             return exclude('excluded_type' if food_type else 'type_not_found')
-        suspect,review,reasons=validate(values,food_type,issues)
-        ing='\n'.join(b['raw'] for b in ingredients if b.get('variant') in (None,scope))
+        ing=block.get('ingredients') or '\n'.join(b['raw'] for b in ingredients if b.get('variant') in (None,scope))
         additives='\n'.join(v.get('additives_raw','') for v in p.get('variants',[]) if v.get('sku')==scope)
         attributes=' '.join(str(v.get('attributes',{})) for v in matching_variants)
         labels=' '.join([p['name'],description,attributes])
@@ -172,12 +219,13 @@ def normalize(p):
             offers=[o for o in offers if o['sku'] in {v['sku'] for v in matching_variants}]
         if block['scope']=='flavour' or (block['scope']=='rendered_table_variant' and len(matching_variants)!=1):
             offers=[]
-        records.append({'id':key,'source':source,'source_product_id':pid,'name':p['name'],'brand':p.get('brand'),'source_url':p.get('source_url'),'fetched_at':p.get('fetched_at'),'is_demo':source=='demo','product_type':food_type,'life_stage':stage,'is_prescription':bool(re.search(r'veterinary|prescription|dietetic',p['name'],re.I) or re.search(r'veterinary diet|prescription diet|dieettitäysravinto|dieettitäysrehu|eläinlääkärin erikoisruoka',labels,re.I)),'is_grain_free':True if re.search(r'grain.free|viljaton',labels,re.I) else None,'declaration_raw':raw,'ingredients_raw':ing,'nutrition_raw':nutrient_text,'nutrition_scope':{'scope':block['scope'],'variant':scope},'as_fed':values,'nutrient_evidence':evidence,'offers':offers,'taurine_declared':taurine,'snapshot_text':p.get('page_text_snapshot'), 'data_suspect':suspect,'needs_review':review,'review_reasons':reasons,'warnings':p.get('warnings',[])})
+        records.append({'id':key,'source':source,'source_product_id':pid,'name':p['name'],'brand':p.get('brand'),'source_url':p.get('source_url'),'fetched_at':p.get('fetched_at'),'is_demo':source=='demo','product_type':food_type,'life_stage':stage,'is_prescription':bool(re.search(r'veterinary|prescription|dietetic',p['name'],re.I) or re.search(r'veterinary diet|prescription diet|dieettitäysravinto|dieettitäysrehu|eläinlääkärin erikoisruoka',labels,re.I)),'is_grain_free':True if re.search(r'grain.free|viljaton',labels,re.I) else None,'declaration_raw':raw,'ingredients_raw':ing,'nutrition_raw':nutrient_text,'nutrition_scope':{'scope':block['scope'],'variant':scope},'as_fed':values,'nutrient_evidence':evidence,'offers':offers,'taurine_declared':taurine,'snapshot_text':p.get('page_text_snapshot'), 'warnings':p.get('warnings',[])})
         r=records[-1]
         r['warnings']=list(r['warnings'])+[e['warning'] for e in evidence if 'warning' in e]
         if len(matching_variants)==1:
             v=matching_variants[0]
             r.update(gtin=v.get('gtin'), label_images=v.get('label_images',[]), size_label=v.get('size_label'))
+        r['data_suspect'],r['needs_review'],r['review_reasons']=validate(values,food_type,issues,record=r)
         if food_type=='dry' and values['moisture'] is None:
             texts=[b['raw'] for b in blocks if b['scope']=='page_description']
             sections=re.split(r'analyyttiset ainesosat|analytical constituents|ravintoaineet',description,flags=re.I)
@@ -188,7 +236,10 @@ def normalize(p):
         r.update(moisture_source='label_table' if values['moisture'] is not None else 'not_declared',
                  moisture_evidence={'url':r['source_url'],'raw':[e['raw'] for e in evidence if e['nutrient']=='moisture']},
                  moisture_confirmed_by=None,moisture_confirmed_at=None)
-    if skipped and not records:
+    for record in records:
+        if addons:
+            record['excluded_addon_scopes']=addons
+    if (skipped or addons) and not records:
         return exclude('mixed_pack')
     if skipped:
         for record in records:

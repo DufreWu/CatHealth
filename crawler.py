@@ -33,10 +33,10 @@ CATEGORIES = {"zooplus": ["https://www.zooplus.fi/shop/kissat/kuivaruoka",
               "peten": ["https://www.petenkoiratarvike.com/kategoria/kissat/kissanruoka/kissan-kuivaruoka-211",
                         "https://www.petenkoiratarvike.com/kategoria/kissat/kissanruoka/kissan-markaruoka-212"]}
 CORE = {
-    "protein": r"raakaproteiini|raakavalkuainen|crude protein",
-    "fat": r"raakarasva|rasvapitoisuus|crude fat",
+    "protein": r"raakaproteiini|raakavalkuainen|proteiini|crude protein",
+    "fat": r"raakarasva|rasvapitoisuus|rasvasisältö|crude fat",
     "fiber": r"raakakuitu|crude fib(?:er|re)",
-    "ash": r"raakatuhka|tuhka|crude ash",
+    "ash": r"raakatuhka|raakatuha|tuhka|hehkutusjäännös|crude ash",
     "moisture": r"kosteus|moisture",
     "calcium": r"kalsium|calcium",
     "phosphorus": r"fosfori|phosphorus",

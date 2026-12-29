@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from crawler import expand_variants
+from crawler import expand_variants, percent_observations
 from database import Database
 from fixtures import product
 from moisture import candidate, recover, review_csv
-from nutrition import classify_declaration, parse_nutrients, validate
+from nutrition import classify_declaration, label_sections, parse_nutrients, validate
 from pipeline import normalize, import_products, standard_offers
 
 
@@ -24,6 +24,24 @@ def food(source, text=BASE):
 
 
 class IterationTests(unittest.TestCase):
+    def test_finnish_panels_preserve_evidence_without_merging(self):
+        text = ('Ravintoaineet: Proteiini: 28.5%, Rasvasisältö: 12%, '
+                'Hehkutusjäännös: 7%, Raakakuitu: 0.5%. '
+                'RAVINTOAINEET: Kosteus: 82%, Proteiini: 11,5%, '
+                'Rasvasisältö: 2.5%, Hehkutusjäännös: 2.5%, Raakakuitu: 0.05%.')
+        first, second = label_sections(text)
+        self.assertNotIn('moisture', first)
+        self.assertEqual(second['moisture'], ['Kosteus: 82%'])
+        self.assertEqual(first['fat'], ['Rasvasisältö: 12%'])
+        self.assertEqual(second['ash'], ['Hehkutusjäännös: 2.5%'])
+        self.assertEqual(len(percent_observations(text, 'test')), 9)
+        record = normalize(food('peten', text))[0][0]
+        self.assertTrue(record['needs_review'])
+        for key in ('protein', 'fat', 'fiber', 'ash'):
+            self.assertIsNone(record['as_fed'][key])
+        self.assertEqual(label_sections('protein 9%, protein 10%'),
+                         [{'protein': ['protein 9%', 'protein 10%']}])
+
     def test_thresholds(self):
         for text,expected in [('protein 65%; fat 30%; ash 7%',False),
                               ('protein 65%; fat 30%; ash 7.01%',True)]:
@@ -123,6 +141,50 @@ class IterationTests(unittest.TestCase):
                 else:
                     self.assertEqual(r['moisture_status'],'moisture_not_declared')
                     self.assertIsNone(r['analysis']['protein_dm_pct'])
+
+    def test_named_panels_and_addons(self):
+        p=food('zooplus')
+        p['variants']=[dict(sku='1',size_label='Siipikarja'),
+                       dict(sku='2',size_label='oheen märkäruoka: wet food')]
+        prose=dict(scope='page_description',raw='Siipikarja ja taimen:\nprotein 10%\nVasikka:\nprotein 11%, fat 3,')
+        p['nutrition_blocks']=[prose]+[dict(scope='variant',source='article',variant=k,raw=LABEL) for k in ('1','2')]
+        r,=normalize(p)[0]
+        self.assertFalse(r['needs_review'])
+        self.assertEqual(r['excluded_addon_scopes'],['2'])
+        prose['raw']='Siipikarja:\nprotein 10%'
+        self.assertTrue(normalize(p)[0][0]['needs_review'])
+        p['variants'][0]['size_label']='Kenguru & ankka'
+        prose['raw']='Lohi & sorsa ja Kenguru & ankka:\nprotein 10%'
+        self.assertTrue(normalize(p)[0][0]['needs_review'])
+
+    def test_inline_flavour_ingredients(self):
+        p=food('peten')
+        names=['Demo kana 85g.', 'Demo ankka 85g.']
+        text=' '.join(n+' Analyyttiset ainesosat: '+LABEL.replace('36',v)+'.'
+                      for n,v in zip(names,['35','37']))
+        p['nutrition_blocks']=[dict(scope='variant',variant='1',raw=text)]
+        self.assertTrue(normalize(p)[0][0]['needs_review'])
+        p['ingredient_blocks']=[dict(variant='1',raw='Demo kana 85g. A. Demo ankka 85g. B.')]
+        a,b=normalize(p)[0]
+        self.assertEqual(a['ingredients_raw'],'Demo kana 85g. A.')
+        self.assertEqual(b['as_fed']['protein'],37)
+        self.assertFalse(a['offers'] or b['offers'])
+
+    def test_finnish_soup_and_ash(self):
+        self.assertEqual(classify_declaration('Onko keitto täysravinto? Ei, tämä on täydentävä ravinto.')[0],
+                         'complementary')
+        self.assertEqual(parse_nutrients('raakatuha (2,15 %)')[0]['ash'],2.15)
+
+    def test_verified_moisture_only_applies_to_matching_snapshot(self):
+        values=dict(protein=11.7,fat=12,fiber=1.7,ash=3.8,moisture=69)
+        r=dict(source='zooplus',gtin='4260275025351',product_type='wet',
+               nutrition_scope=dict(variant='2473642.2'),fetched_at='2026-10-25T15:04:49+00:00',
+               as_fed=values)
+        self.assertFalse(validate(values,'wet',record=r)[1])
+        self.assertTrue(validate(values,'wet',['conflict'],record=r)[1])
+        self.assertTrue(validate(values,'wet',record=dict(r,gtin='other'))[1])
+        values['fat']=11
+        self.assertTrue(validate(values,'wet',record=r)[1])
 
     def test_scoped_flavour_prose(self):
         p=food('zooplus')

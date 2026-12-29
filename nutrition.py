@@ -9,9 +9,9 @@ ROOT = Path(__file__).resolve().parent
 CORE = ('protein', 'fat', 'fiber', 'ash', 'moisture')
 LABELS = {
  'protein':r'raakaproteiini|raakavalkuainen|valkuainen|proteiini|crude protein|protein',
- 'fat':r'raakarasva|rasvapitoisuus|crude fat|fat',
+ 'fat':r'raakarasva|rasvapitoisuus|rasvasisältö|crude fat|fat',
  'fiber':r'raakakuitu|crude fib(?:er|re)|fib(?:er|re)',
- 'ash':r'raakatuhka|tuhka|crude ash|ash',
+ 'ash':r'raakatuhka|raakatuha|tuhka|hehkutusjäännös|crude ash|ash',
  'moisture':r'kosteus|moisture', 'calcium':r'kalsium|calcium',
  'phosphorus':r'fosfori|phosphorus', 'magnesium':r'magnesium', 'sodium':r'natrium|sodium',
  'taurine':r'tauriini|taurine'}
@@ -86,6 +86,22 @@ def parse_nutrients(text):
     return values, issues, evidence
 
 
+def label_sections(text):
+    """Keep repeated Finnish panels in source order for display only."""
+    parts = re.split(r'(?<!\w)ravintoaineet\s*:', text, flags=re.I)
+    parts = parts[1:] if len(parts) >= 3 and not parts[0].strip() else [text]
+    sections = []
+    for part in parts:
+        _, _, evidence = parse_nutrients(part)
+        fields = {}
+        for item in evidence:
+            raw = fields.setdefault(item['nutrient'], [])
+            if item['raw'] not in raw:
+                raw.append(item['raw'])
+        sections.append(fields)
+    return sections
+
+
 def classify_declaration(text):
     cfg = json.loads((ROOT/'config/declarations.json').read_text(encoding='utf-8'))
     for kind in ('complementary_stems', 'complementary', 'complete', 'inflected'):
@@ -102,7 +118,20 @@ def classify_declaration(text):
     return 'declaration_not_found', None
 
 
-def validate(values, food_type, issues=()):
+def verified_moisture(record):
+    # A second label confirms this snapshot only. Never supply or replace values.
+    if record.get('product_type')!='wet' or not record.get('gtin'):
+        return None
+    entries=json.loads((ROOT/'config/verified_moisture.json').read_text(encoding='utf-8'))
+    entry=entries.get(str(record['gtin']))
+    if (entry and entry['source']==record['source'] and entry['fetched_at']==record['fetched_at']
+            and entry['variant']==record['nutrition_scope']['variant']
+            and entry['core']=={k:record['as_fed'].get(k) for k in CORE}):
+        return entry
+    return None
+
+
+def validate(values, food_type, issues=(), *, record=None):
     rules = config()['validation']
     reasons = list(issues)
     suspect = any(v is not None and (not math.isfinite(v) or v < 0 or v > 100) for v in values.values())
@@ -115,6 +144,8 @@ def validate(values, food_type, issues=()):
     limits = {'protein':rules['protein'], 'fat':rules['fat'], 'moisture':rules[food_type]}
     for k, (lo, hi) in limits.items():
         if values.get(k) is not None and not lo <= values[k] <= hi:
+            if k=='moisture' and record and verified_moisture(record):
+                continue
             reasons.append(f'{k}: 超出入库复核范围 {lo}–{hi}%')
     return suspect, bool(reasons), reasons
 
